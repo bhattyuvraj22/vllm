@@ -1,0 +1,49 @@
+name: Reproduce 72082
+
+on:
+  push:
+    branches: [test/72082-reproduction]
+
+permissions:
+  contents: read
+
+jobs:
+  reproduce:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ubi: ["9.8", "9.9"]
+        arch: [ppc64le, amd64]
+
+    steps:
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1
+        with:
+          platforms: ppc64le
+
+      - name: Test dependencies
+        run: |
+          docker run --rm \
+            --platform linux/${{ matrix.arch }} \
+            registry.access.redhat.com/ubi9/ubi-minimal:${{ matrix.ubi }} \
+            bash -c '
+              uname -m
+              rpm -ivh https://dl.fedoraproject.org/pub/epel/epel-release-latest-9.noarch.rpm || rpm -q epel-release || exit 1
+              microdnf repolist || exit 1
+
+              for p in protobuf numactl-devel openmpi openmpi-devel; do
+                echo "===== TEST: $p ====="
+                microdnf install -y "$p"
+                echo "EXIT_CODE=$?"
+              done
+
+              echo "===== PINNED OPENSSL ====="
+              version=$(rpm -q --qf "%{VERSION}-%{RELEASE}" openssl-libs)
+              microdnf install -y "openssl-devel-$version"
+              echo "EXIT_CODE=$?"
+
+              echo "===== UNPINNED OPENSSL ====="
+              microdnf install -y openssl-devel
+              echo "EXIT_CODE=$?"
+              rpm -q openssl-libs openssl-devel
+            '
