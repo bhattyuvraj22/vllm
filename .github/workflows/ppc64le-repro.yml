@@ -1,4 +1,4 @@
-name: Validate 72082 candidate
+name: Final validation 72082
 
 on:
   push:
@@ -8,68 +8,178 @@ permissions:
   contents: read
 
 jobs:
-  validate:
+  wheel-audit:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        ubi: ["9.8", "9.9"]
-        stage: [builder, runtime]
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Download IBM PowerPC wheels
+        run: |
+          mkdir -p /tmp/wheels
+          torch=$(sed -nE 's/^torch==([0-9.]+);.*"ppc64le".*/\1/p' requirements/cpu.txt)
+          test -n "$torch"
+
+          IFS=. read -r major minor patch <<< "$torch"
+          vision="0.$((minor+15)).$patch"
+          audio="$major.$((minor-2)).$patch"
+
+          for pkg in "torch==$torch" "torchvision==$vision" "torchaudio==$audio"; do
+            if ! python3 -m pip download \
+              --no-deps --only-binary=:all: \
+              --platform manylinux_2_34_ppc64le \
+              --python-version 3.14 \
+              --implementation cp --abi cp314 \
+              --index-url https://wheels.developerfirst.ibm.com/ppc64le/linux/+simple/ \
+              --dest /tmp/wheels "$pkg"; then
+              echo "WHEEL_UNVERIFIED: $pkg"
+            fi
+          done
+
+      - name: Inspect ELF dependencies for MPI
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import zipfile
+          import subprocess
+          import tempfile
+          import re
+
+          wheels = list(pathlib.Path("/tmp/wheels").glob("*.whl"))
+          assert any(w.name.startswith("torch-") for w in wheels)
+
+          mpi = re.compile(
+              r"^lib(?:mpi|mpich|open-rte|open-pal|oshmem)",
+              re.I
+          )
+          external = []
+
+          for wheel in wheels:
+              print("AUDITING:", wheel.name)
+              with zipfile.ZipFile(wheel) as z:
+                  bundled = {pathlib.Path(n).name for n in z.namelist()}
+                  count = 0
+
+                  for member in z.namelist():
+                      if ".so" not in pathlib.Path(member).name:
+                          continue
+                      data = z.read(member)
+                      if not data.startswith(b"\x7fELF"):
+                          continue
+
+                      count += 1
+                      with tempfile.NamedTemporaryFile() as f:
+                          f.write(data)
+                          f.flush()
+                          output = subprocess.check_output(
+                              ["readelf", "-d", f.name],
+                              text=True
+                          )
+
+                      for dep in re.findall(
+                          r"\(NEEDED\).*?\[(.*?)\]", output
+                      ):
+                          if mpi.search(dep):
+                              print("MPI_REFERENCE:", member, dep)
+                              if dep not in bundled:
+                                  external.append((member, dep))
+
+                  assert count > 0
+                  print("ELF_FILES_CHECKED:", count)
+
+          assert not external, external
+          print("MPI_LINKAGE_CHECK_PASSED")
+
+          assert len(wheels) == 3, "Some wheels remain unverified"
+          print("WHEEL_AUDIT_PASSED")
+          PY
+
+  full-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1
         with:
           platforms: ppc64le
 
-      - name: Extract patched installation commands
-        env:
-          STAGE: ${{ matrix.stage }}
+      - name: Check runner resources
         run: |
-          python3 - <<'PYTEST'
-          import os
-          import re
-          from pathlib import Path
+          df -h
+          free -h
+          docker run --rm --platform linux/ppc64le alpine uname -m
 
-          s = Path("docker/build_vllm_ppc64le.sh").read_text()
-          d = Path("docker/Dockerfile.ppc64le").read_text()
-          version = re.search(
-              r"ARG PYTHON_VERSION=([^\s]+)", d
-          ).group(1)
-
-          if os.environ["STAGE"] == "builder":
-              block = s.split(
-                  "# install system dependencies", 1
-              )[1].split("# Python virtual environment", 1)[0]
-              block = block[block.index("rpm -ivh"):]
-              checks = '''
-          rpm -q protobuf protobuf-devel protobuf-lite-devel
-          rpm -q protobuf-compiler numactl-devel
-          rpm -q openssl-libs openssl-devel
-          protoc --version
-          test -e /usr/lib64/libprotobuf.so.25
-          '''
-          else:
-              block = d.split(" AS vllm-openai", 1)[1]
-              block = block[block.index("rpm -ivh"):]
-              end = "&& microdnf clean all"
-              block = block[:block.index(end) + len(end)]
-              checks = '''
-          rpm -q numactl numactl-devel openssl-libs
-          '''
-
-          Path("/tmp/validate.sh").write_text(
-              "set -euxo pipefail\n"
-              + f"PYTHON_VERSION={version}\n"
-              + block + "\n" + checks
-              + "\necho DEPENDENCY_TEST_PASSED\n"
-          )
-          PYTEST
-
-      - name: Validate patched dependencies
+      - name: Build complete patched Docker image
         run: |
-          docker run --rm -i --platform linux/ppc64le \
-            -v "$PWD/docker/ppc64le-centos.repo:/etc/yum.repos.d/ppc64le-centos.repo:ro" \
-            registry.access.redhat.com/ubi9/ubi-minimal:${{ matrix.ubi }} \
-            bash -s < /tmp/validate.sh
+          docker build \
+            --platform linux/ppc64le \
+            --build-arg BASE_UBI_IMAGE_TAG=9.8 \
+            --progress=plain \
+            -f docker/Dockerfile.ppc64le \
+            -t vllm-72082:patched .
+          echo FULL_BUILD_PASSED
+
+      - name: Validate installed libraries
+        run: |
+          docker run --rm \
+            --platform linux/ppc64le \
+            --entrypoint /opt/vllm/bin/python \
+            vllm-72082:patched \
+            -c '
+          import torch
+          import torchvision
+          import torchaudio
+          import vllm
+          print(torch.__config__.show())
+          print("MPI available:", torch.distributed.is_mpi_available())
+          print("Gloo available:", torch.distributed.is_gloo_available())
+          assert torch.distributed.is_gloo_available()
+          assert torch.ones(4).sum().item() == 4
+          print("IMPORT_AND_TENSOR_TEST_PASSED")
+          '
+
+      - name: Offline inference smoke test
+        run: |
+          docker run --rm -i \
+            --platform linux/ppc64le \
+            --shm-size=2g \
+            -e HF_HOME=/tmp/hf \
+            -e TORCH_COMPILE_DISABLE=1 \
+            -e OMP_NUM_THREADS=2 \
+            -e VLLM_CPU_OMP_THREADS_BIND=nobind \
+            -e VLLM_CPU_KVCACHE_SPACE=1 \
+            --entrypoint /bin/bash \
+            vllm-72082:patched -s <<'BASH'
+          set -e
+
+          cat > /tmp/smoke.py <<'PY'
+          from vllm import LLM, SamplingParams
+
+          if __name__ == "__main__":
+              llm = LLM(
+                  model="facebook/opt-125m",
+                  dtype="float32",
+                  max_model_len=128,
+                  max_num_seqs=1,
+                  enforce_eager=True,
+              )
+
+              outputs = llm.generate(
+                  ["The capital of France is"],
+                  SamplingParams(
+                      temperature=0,
+                      max_tokens=8,
+                  ),
+              )
+
+              assert len(outputs) == 1
+              assert outputs[0].outputs[0].token_ids
+              print(outputs[0].outputs[0].text)
+              print("INFERENCE_SMOKE_TEST_PASSED")
+          PY
+
+          /opt/vllm/bin/python /tmp/smoke.py
+          BASH
