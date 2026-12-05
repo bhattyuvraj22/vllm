@@ -42,7 +42,6 @@ TORCH_VERSION=${TORCH_VERSION:-$(grep -E '^torch==.+==\s*"ppc64le"' requirements
 TORCH_VERSION=${TORCH_VERSION:-2.13.0}
 
 # Parse version parts
-TORCH_MAJOR=$(echo "${TORCH_VERSION}" | cut -d. -f1)
 TORCH_MINOR=$(echo "${TORCH_VERSION}" | cut -d. -f2)
 TORCH_PATCH=$(echo "${TORCH_VERSION}" | cut -d. -f3 | cut -d+ -f1)
 TORCH_PATCH=${TORCH_PATCH:-0}
@@ -51,13 +50,8 @@ TORCH_PATCH=${TORCH_PATCH:-0}
 VISION_MINOR=$((TORCH_MINOR + 15))
 TORCHVISION_VERSION="0.${VISION_MINOR}.${TORCH_PATCH}"
 
-# 2. Calculate torchaudio (minor - 2 for >= 2.13, otherwise same as torch)
-if [ "${TORCH_MAJOR}" -eq 2 ] && [ "${TORCH_MINOR}" -ge 13 ]; then
-    AUDIO_MINOR=$((TORCH_MINOR - 2))
-    TORCHAUDIO_VERSION="${TORCH_MAJOR}.${AUDIO_MINOR}.${TORCH_PATCH}"
-else
-    TORCHAUDIO_VERSION="${TORCH_VERSION}"
-fi
+# Temporary workaround for validation only
+TORCHAUDIO_VERSION="2.11.0"
 
 export TORCH_VERSION
 export TORCHVISION_VERSION

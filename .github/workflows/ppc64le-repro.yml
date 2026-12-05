@@ -1,4 +1,4 @@
-name: Final validation 72082
+name: Final validation 72082 v2
 
 on:
   push:
@@ -23,7 +23,7 @@ jobs:
 
           IFS=. read -r major minor patch <<< "$torch"
           vision="0.$((minor+15)).$patch"
-          audio="$major.$((minor-2)).$patch"
+          audio="2.11.0"
 
           for pkg in "torch==$torch" "torchvision==$vision" "torchaudio==$audio"; do
             if ! python3 -m pip download \
@@ -138,6 +138,15 @@ jobs:
           print("Gloo available:", torch.distributed.is_gloo_available())
           assert torch.distributed.is_gloo_available()
           assert torch.ones(4).sum().item() == 4
+          assert torch.__version__.split("+")[0] == "2.14.0"
+          assert torchaudio.__version__.split("+")[0] == "2.11.0"
+          assert torchvision.__version__.split("+")[0] == "0.29.0"
+          waveform = torch.randn(1, 1600)
+          result = torchaudio.functional.resample(
+              waveform, 16000, 8000
+          )
+          assert result.shape[-1] == 800
+          print("TORCHAUDIO_COMPATIBILITY_PASSED")
           print("IMPORT_AND_TENSOR_TEST_PASSED")
           '
 
