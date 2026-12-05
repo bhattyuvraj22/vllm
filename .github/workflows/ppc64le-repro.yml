@@ -1,4 +1,4 @@
-name: Reproduce 72082
+name: Validate 72082 candidate
 
 on:
   push:
@@ -8,42 +8,68 @@ permissions:
   contents: read
 
 jobs:
-  reproduce:
+  validate:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         ubi: ["9.8", "9.9"]
-        arch: [ppc64le, amd64]
+        stage: [builder, runtime]
 
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1
         with:
           platforms: ppc64le
 
-      - name: Test dependencies
+      - name: Extract patched installation commands
+        env:
+          STAGE: ${{ matrix.stage }}
         run: |
-          docker run --rm \
-            --platform linux/${{ matrix.arch }} \
+          python3 - <<'PYTEST'
+          import os
+          import re
+          from pathlib import Path
+
+          s = Path("docker/build_vllm_ppc64le.sh").read_text()
+          d = Path("docker/Dockerfile.ppc64le").read_text()
+          version = re.search(
+              r"ARG PYTHON_VERSION=([^\s]+)", d
+          ).group(1)
+
+          if os.environ["STAGE"] == "builder":
+              block = s.split(
+                  "# install system dependencies", 1
+              )[1].split("# Python virtual environment", 1)[0]
+              block = block[block.index("rpm -ivh"):]
+              checks = '''
+          rpm -q protobuf protobuf-devel protobuf-lite-devel
+          rpm -q protobuf-compiler numactl-devel
+          rpm -q openssl-libs openssl-devel
+          protoc --version
+          test -e /usr/lib64/libprotobuf.so.25
+          '''
+          else:
+              block = d.split(" AS vllm-openai", 1)[1]
+              block = block[block.index("rpm -ivh"):]
+              end = "&& microdnf clean all"
+              block = block[:block.index(end) + len(end)]
+              checks = '''
+          rpm -q numactl numactl-devel openssl-libs
+          '''
+
+          Path("/tmp/validate.sh").write_text(
+              "set -euxo pipefail\n"
+              + f"PYTHON_VERSION={version}\n"
+              + block + "\n" + checks
+              + "\necho DEPENDENCY_TEST_PASSED\n"
+          )
+          PYTEST
+
+      - name: Validate patched dependencies
+        run: |
+          docker run --rm -i --platform linux/ppc64le \
+            -v "$PWD/docker/ppc64le-centos.repo:/etc/yum.repos.d/ppc64le-centos.repo:ro" \
             registry.access.redhat.com/ubi9/ubi-minimal:${{ matrix.ubi }} \
-            bash -c '
-              uname -m
-              rpm -ivh https://dl.fedoraproject.org/pub/epel/epel-release-latest-9.noarch.rpm || rpm -q epel-release || exit 1
-              microdnf repolist || exit 1
-
-              for p in protobuf numactl-devel openmpi openmpi-devel; do
-                echo "===== TEST: $p ====="
-                microdnf install -y "$p"
-                echo "EXIT_CODE=$?"
-              done
-
-              echo "===== PINNED OPENSSL ====="
-              version=$(rpm -q --qf "%{VERSION}-%{RELEASE}" openssl-libs)
-              microdnf install -y "openssl-devel-$version"
-              echo "EXIT_CODE=$?"
-
-              echo "===== UNPINNED OPENSSL ====="
-              microdnf install -y openssl-devel
-              echo "EXIT_CODE=$?"
-              rpm -q openssl-libs openssl-devel
-            '
+            bash -s < /tmp/validate.sh
